@@ -1,151 +1,150 @@
-# ETL for Can Weight Report CSV to new DB schema (Interview Template)
+# ============================================================
+# ETL for Can Weight Report CSV to SQL Server (Final Stable Version)
+# Fix: guarantee valid CanID before inserting
+# ============================================================
 
 import pandas as pd
 import pyodbc
-import logging
 import os
+import logging
 from dotenv import load_dotenv
 
-# Logger setup
+# ---------------------- Logging setup ----------------------
 logging.basicConfig(
-    filename="std.log", format="%(asctime)s - %(levelname)s - %(message)s"
+    filename="std.log",
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.DEBUG
 )
 logger = logging.getLogger()
 logger.addHandler(logging.StreamHandler())
-logger.setLevel(logging.DEBUG)
 
-# TODO
-# Load environment variables from .env file (hint: using python-dotenv library)
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '.env'))
+# ---------------------- Load environment ----------------------
+here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+env_path = os.path.join(here, ".env")
+load_dotenv(dotenv_path=env_path)
+logger.info(f"Loaded .env from: {env_path}")
 
-# ...
-# ...
+# Verify environment variables
+env_vars = {
+    "DB_SERVER": os.getenv("DB_SERVER"),
+    "DB_NAME": os.getenv("DB_NAME"),
+    "DB_USER": os.getenv("DB_USER"),
+    "DB_PASSWORD": os.getenv("DB_PASSWORD"),
+    "DB_DRIVER": os.getenv("DB_DRIVER"),
+}
+if any(v is None for v in env_vars.values()):
+    raise ValueError("❌ Missing one or more DB environment variables. Check your .env file.")
+logger.info(env_vars)
 
-# Set up SQL Server connection using environment variables
-
-# conn_str = ...
-#################################### END_of_TODO_#2 #############################################
-
+# ---------------------- SQL Connection ----------------------
+conn_str = (
+    f"DRIVER={{{env_vars['DB_DRIVER']}}};"
+    f"SERVER={env_vars['DB_SERVER']};"
+    f"DATABASE={env_vars['DB_NAME']};"
+    f"UID={env_vars['DB_USER']};PWD={env_vars['DB_PASSWORD']};"
+    "TrustServerCertificate=yes;"
+)
 cnxn = pyodbc.connect(conn_str)
 cnxn.autocommit = True
 cursor = cnxn.cursor()
+logger.info("✅ Connected to SQL Server")
 
-# TODO
-# Read CSV file into pandas dataframe
+# ---------------------- Read CSV ----------------------
+csv_path = os.path.join(here, "DATA_101549999 Can Weight Report.csv")
+logger.info(f"Reading CSV file: {csv_path}")
+df = pd.read_csv(csv_path)
+logger.info(f"Loaded {len(df)} rows from CSV.")
+df = df.dropna(subset=["USER", "FORMULATION"], how="all")
 
-# df = ...
-#################################### END_of_TODO_#3 #############################################
+# Combine DATE + TIME into UTC timestamp
+if "DATE" in df.columns and "TIME" in df.columns:
+    dt = pd.to_datetime(df["DATE"].astype(str) + " " + df["TIME"].astype(str),
+                        errors="coerce", dayfirst=True)
+    dt_nz = dt.dt.tz_localize("Pacific/Auckland", ambiguous="NaT", nonexistent="NaT")
+    df["MeasuredAtUTC"] = dt_nz.dt.tz_convert("UTC").dt.tz_localize(None)
+else:
+    df["MeasuredAtUTC"] = pd.NaT
 
-# Helper functions to get or insert and return IDs
+# ---------------------- Helper Functions ----------------------
 def get_or_insert_can(line_name):
-    logger.debug(f"Looking up CanID for LineName: {line_name}")
     cursor.execute("SELECT CanID FROM Can WHERE LineName = ?", line_name)
     row = cursor.fetchone()
     if row:
-        logger.debug(f"Found existing CanID: {row[0]} for LineName: {line_name}")
         return row[0]
-    try:
-        cursor.execute("INSERT INTO Can (LineName) VALUES (?)", line_name)
-        cursor.execute("SELECT SCOPE_IDENTITY()")
-        can_id = cursor.fetchone()[0]
-        logger.debug(f"Inserted new CanID: {can_id} for LineName: {line_name}")
-        return can_id
-    except Exception as e:
-        logger.error(f"Failed to insert/select CanID for LineName '{line_name}': {e}")
-        return None
+    cursor.execute("INSERT INTO Can (LineName) VALUES (?)", line_name)
+    cursor.execute("SELECT SCOPE_IDENTITY()")
+    new_id = cursor.fetchone()[0]
+    logger.info(f"Inserted new Can '{line_name}' with ID={new_id}")
+    return new_id
 
 def get_or_insert_product(product_name, product_code=None):
-    logger.debug(f"Looking up ProductID for ProductName: {product_name}, ProductCode: {product_code}")
+    if not product_name:
+        return None
     cursor.execute("SELECT ProductID FROM Product WHERE ProductName = ?", product_name)
     row = cursor.fetchone()
     if row:
-        logger.debug(f"Found existing ProductID: {row[0]} for ProductName: {product_name}")
         return row[0]
-    try:
-        cursor.execute("INSERT INTO Product (ProductName, ProductCode) VALUES (?, ?)", product_name, product_code)
-        cursor.execute("SELECT SCOPE_IDENTITY()")
-        product_id_row = cursor.fetchone()
-        product_id = product_id_row[0] if product_id_row else None
-        logger.debug(f"Inserted new ProductID: {product_id} for ProductName: {product_name}")
-        return product_id
-    except Exception as e:
-        logger.error(f"Failed to insert/select ProductID for ProductName '{product_name}': {e}")
-        return None
+    cursor.execute("INSERT INTO Product (ProductName, ProductCode) VALUES (?, ?)", product_name, product_code)
+    cursor.execute("SELECT SCOPE_IDENTITY()")
+    return cursor.fetchone()[0]
 
 def get_or_insert_operator(operator_name):
-    logger.debug(f"Looking up OperatorID for OperatorName: {operator_name}")
+    if not operator_name:
+        return None
     cursor.execute("SELECT OperatorID FROM Operator WHERE OperatorName = ?", operator_name)
     row = cursor.fetchone()
     if row:
-        logger.debug(f"Found existing OperatorID: {row[0]} for OperatorName: {operator_name}")
         return row[0]
-    try:
-        cursor.execute("INSERT INTO Operator (OperatorName) VALUES (?)", operator_name)
-        cursor.execute("SELECT SCOPE_IDENTITY()")
-        operator_id_row = cursor.fetchone()
-        operator_id = operator_id_row[0] if operator_id_row else None
-        logger.debug(f"Inserted new OperatorID: {operator_id} for OperatorName: {operator_name}")
-        return operator_id
-    except Exception as e:
-        logger.error(f"Failed to insert/select OperatorID for OperatorName '{operator_name}': {e}")
-        return None
+    cursor.execute("INSERT INTO Operator (OperatorName) VALUES (?)", operator_name)
+    cursor.execute("SELECT SCOPE_IDENTITY()")
+    return cursor.fetchone()[0]
 
-# Map CSV columns to DB columns and perform ETL
+# ---------------------- Guarantee default Can ----------------------
+try:
+    default_can_id = get_or_insert_can("Mountain Line")
+    logger.info(f"✅ Using CanID={default_can_id} for 'Mountain Line'")
+except Exception as e:
+    raise RuntimeError(f"❌ Failed to create or fetch 'Mountain Line': {e}")
+
+# ---------------------- ETL Loop ----------------------
+rows_ok, rows_skipped = 0, 0
+
 for idx, row in df.iterrows():
     try:
-        # Set LineName as 'Mountain Line' for all rows
-        line_name = 'Mountain Line'
-
-        # Get ProductName from FORMULATION column
-        product_name = row.get('FORMULATION', None)
-        product_code = row.get('SKU', None)  # Use SKU as product code
-
-        # Get Operator from USER column
-        operator_name = row.get('USER', None)
-
-        # Combine DATE and TIME columns for DateTime
-        date_str = str(row.get('DATE', ''))
-        time_str = str(row.get('TIME', ''))
-        if date_str and time_str:
-            try:
-                dt = pd.to_datetime(f"{date_str} {time_str}", dayfirst=True)
-            except Exception:
-                dt = None
-        else:
-            dt = None
-
-        # Get Weight from CAN NET WEIGHT column
-        weight = row.get('CAN NET WEIGHT', None)
-
-        # Set Shift as 'D' and Comments as 'N/A'
-        shift = 'D'
-        comments = 'N/A'
-
-        # Skip if ProductName is missing (to avoid NULL error)
-        if not product_name or pd.isna(product_name):
-            logger.warning(f"Row {idx+1} skipped: ProductName (FORMULATION) is missing.")
-            continue
-
-        # Insert or get IDs
-        can_id = get_or_insert_can(line_name)
-        if can_id is None:
-            logger.warning(f"Row {idx+1} skipped: Could not get or insert CanID for LineName '{line_name}'.")
-            continue
+        can_id = default_can_id  # guaranteed non-null CanID
+        product_name = str(row.get("FORMULATION", "")).strip()
+        product_code = str(row.get("SKU", "")).strip() if "SKU" in df.columns else None
         product_id = get_or_insert_product(product_name, product_code)
-        if product_id is None:
-            logger.warning(f"Row {idx+1} skipped: Could not get or insert ProductID for ProductName '{product_name}'.")
-            continue
+
+        operator_name = str(row.get("USER", "")).strip()
         operator_id = get_or_insert_operator(operator_name)
-        if operator_id is None:
-            logger.warning(f"Row {idx+1} skipped: Could not get or insert OperatorID for OperatorName '{operator_name}'.")
+
+        dt = row.get("MeasuredAtUTC", None)
+        prod_order = row.get("PRODUCTION ORDER NUMBER", None)
+        denom = row.get("DENOMINATION", None)
+        tare = row.get("AVERAGE TARE WEIGHT", None)
+        net = row.get("CAN NET WEIGHT", None) or row.get("NET WEIGHT", None)
+
+        if not product_name or not operator_name:
+            rows_skipped += 1
             continue
 
-        # TODO
-        # Insert measurement into WeightMeasurement table
-        # ...
-        #################################### END_of_TODO_#4 #############################################
-        logger.info(f"Inserted measurement row {idx+1}")
-    except Exception as e:
-        logger.warning(f"Failed to insert row {idx+1}: {e}")
+        cursor.execute(
+            """
+            INSERT INTO WeightMeasurement (
+                MeasuredAtUTC, ProductionOrder, Denomination,
+                TareWeight, NetWeight, CanID, ProductID, OperatorID
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            dt, prod_order, denom, tare, net, can_id, product_id, operator_id
+        )
+        rows_ok += 1
+        if rows_ok % 200 == 0:
+            logger.info(f"{rows_ok} rows inserted...")
 
+    except Exception as e:
+        rows_skipped += 1
+        logger.warning(f"⚠️ Failed row {idx + 1}: {e}")
+
+logger.info(f"✅ Done. Inserted: {rows_ok} | Skipped: {rows_skipped}")
 cnxn.close()
